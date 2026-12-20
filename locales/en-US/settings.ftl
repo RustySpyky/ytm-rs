@@ -443,6 +443,8 @@ settings-listenbrainz-token-link = Get your token on listenbrainz.org
 # After "ListenBrainz: ", when Connect is pressed.
 settings-listenbrainz-token-missing = paste your user token first
 settings-listenbrainz-token-refused = ListenBrainz didn't accept that token
+settings-listenbrainz-client = Client label
+settings-listenbrainz-client-hint = Name sent to ListenBrainz as the submitting client; leave empty for Aeri Karaoke
 settings-listenbrainz-server = Server
 settings-listenbrainz-server-hint = Leave empty for ListenBrainz, or paste another server's API address
 # After "ListenBrainz: ", when the Server field isn't a web address.

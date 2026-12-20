@@ -1,0 +1,86 @@
+name: Fork build
+
+# Personal fork builds: artifacts only, never a GitHub Release.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    name: macos (aarch64)
+    runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: fork-aarch64
+      - name: Test
+        run: cargo test --locked --target aarch64-apple-darwin listenbrainz
+      - name: Build
+        run: cargo build --release --locked --target aarch64-apple-darwin
+      - name: Package DMG and portable zip
+        run: |
+          VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          bin="target/aarch64-apple-darwin/release/ytm-rs"
+          stage="out/dmg"
+          mkdir -p "$stage"
+          sh macos/bundle.sh "$bin" "$VERSION" "$stage"
+          ln -s /Applications "$stage/Applications"
+          for try in 1 2 3; do
+            hdiutil create -volname "Aeri" -srcfolder "$stage" -ov -format UDZO "out/aeri-fork-$VERSION-macos-aarch64.dmg" && break
+            sleep 10
+          done
+          [ -f "out/aeri-fork-$VERSION-macos-aarch64.dmg" ]
+          dir="aeri-fork-portable-$VERSION-macos-aarch64"
+          mkdir -p "out/$dir"
+          sh macos/bundle.sh "$bin" "$VERSION" "out/$dir" portable
+          cp README.md LICENSE "out/$dir/"
+          ditto -c -k --norsrc --keepParent "out/$dir" "out/$dir.zip"
+      - uses: actions/upload-artifact@v5
+        with:
+          name: aeri-fork-macos-aarch64
+          path: |
+            out/*.dmg
+            out/*.zip
+          if-no-files-found: error
+
+  windows:
+    name: windows (x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: fork-x64
+      - name: Test
+        run: cargo test --locked listenbrainz
+      - name: Build
+        run: cargo build --release --locked
+      - name: Package portable zip
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          $out = "installer\Output\portable-fork"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          Copy-Item "target\release\ytm-rs.exe", installer\portable.txt, README.md, LICENSE $out
+          & "$env:SystemRoot\System32\tar.exe" -a -c -f "installer\Output\aeri-fork-portable-$version-windows-x64.zip" -C $out ytm-rs.exe portable.txt README.md LICENSE
+          if ($LASTEXITCODE) { exit 1 }
+      - uses: actions/upload-artifact@v5
+        with:
+          name: aeri-fork-windows-x64
+          path: installer/Output/aeri-fork-portable-*-windows-x64.zip
+          if-no-files-found: error

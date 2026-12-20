@@ -19,6 +19,26 @@ const ROOT: &str = "https://api.listenbrainz.org/1/";
 const VAULT: &str = "listenbrainz";
 /// ListenBrainz takes up to 1000 listens per request; this keeps each one small.
 const BATCH: usize = 100;
+/// The honest default `submission_client` label; no personal name.
+pub const DEFAULT_CLIENT: &str = "Aeri Karaoke";
+/// Preset labels offered in Settings; the field itself is free text.
+pub const CLIENT_PRESETS: &[&str] = &[DEFAULT_CLIENT, "Aeri", "Aeri Fork", "BitChord"];
+static CLIENT: LazyLock<Mutex<String>> = LazyLock::new(|| Mutex::new(DEFAULT_CLIENT.to_owned()));
+
+fn normalize_client(input: &str) -> String {
+    let trimmed: String = input.trim().chars().take(80).collect();
+    if trimmed.is_empty() { DEFAULT_CLIENT.to_owned() } else { trimmed }
+}
+
+/// Set the `submission_client` label sent with listens. Blank resets to the default.
+pub fn set_client(input: &str) {
+    *CLIENT.lock().unwrap() = normalize_client(input);
+}
+
+/// The current `submission_client` label.
+pub fn client() -> String {
+    CLIENT.lock().unwrap().clone()
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Listen {
@@ -297,7 +317,7 @@ fn persist_queue(st: &State) {
 fn metadata(l: &Listen) -> Value {
     let mut info = json!({
         "media_player": "Aeri",
-        "submission_client": "Aeri",
+        "submission_client": client(),
         "submission_client_version": env!("CARGO_PKG_VERSION"),
         "music_service": "music.youtube.com",
         "music_service_name": "YouTube Music",
@@ -370,6 +390,14 @@ mod tests {
         let two = listens_body(&[listen(None, None), listen(None, None)]);
         assert_eq!(two["listen_type"], "import");
         assert_eq!(two["payload"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn client_label_defaults_honestly_and_caps() {
+        assert_eq!(normalize_client("  "), DEFAULT_CLIENT);
+        assert_eq!(normalize_client("  Aeri Fork  "), "Aeri Fork");
+        assert_eq!(normalize_client(&"x".repeat(100)).len(), 80);
+        assert!(!DEFAULT_CLIENT.contains("Ryan"));
     }
 
     #[test]

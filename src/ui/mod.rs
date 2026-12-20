@@ -555,6 +555,8 @@ pub struct App {
     listenbrainz_token: String,
     /// The server typed in Settings; starts as the connected one, so a reconnect keeps it.
     listenbrainz_server: String,
+    /// Editable ListenBrainz `submission_client` label.
+    listenbrainz_client: String,
     listenbrainz_busy: Arc<AtomicBool>,
     listenbrainz_result: Arc<std::sync::Mutex<Option<Result<String, String>>>>,
     /// The play generation Last.fm and ListenBrainz last heard about, and whether it was
@@ -1364,6 +1366,7 @@ impl App {
         backend.set_audio_cache(if audio_cache { crate::audio_cache::cap_bytes(audio_cache_gb) } else { 0 });
         let hide_explicit = get("hide_explicit").is_some_and(|v| v == "1");
         crate::listenbrainz::init(backend.data_dir());
+        crate::listenbrainz::set_client(&get("listenbrainz_client").unwrap_or_default());
         let restricted_mode = get("restricted_mode").is_some_and(|v| v == "1");
         backend.set_hide_explicit(hide_explicit, restricted_mode);
         let locale = crate::locale::Locale::from_codes(get("content_language").as_deref(), get("content_country").as_deref());
@@ -1415,6 +1418,7 @@ impl App {
             listenbrainz_user: crate::listenbrainz::user(),
             listenbrainz_token: String::new(),
             listenbrainz_server: crate::listenbrainz::server().unwrap_or_default(),
+            listenbrainz_client: crate::listenbrainz::client(),
             listenbrainz_busy: Default::default(),
             listenbrainz_result: Default::default(),
             queue_checked: None,
@@ -3448,6 +3452,7 @@ impl App {
         storage.set_string("discord_enabled", b(self.discord_enabled));
         storage.set_string("discord", serde_json::to_string(&self.discord_prefs).unwrap_or_default());
         storage.set_string("remote_enabled", b(self.remote_enabled));
+        storage.set_string("listenbrainz_client", crate::listenbrainz::client());
         storage.set_string("default_theme", b(false));
         if dev_var("YTM_APPEARANCE").is_none() {
             storage.set_string("appearance", self.appearance.key().to_owned());

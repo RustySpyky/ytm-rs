@@ -4773,6 +4773,27 @@ fn settings_connections(app: &mut App, ui: &mut Ui) {
             connect |= typed && !busy && resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             ui.add_space(12.0);
         }
+        // Editable submission_client label, with honest presets; shown connected or not.
+        if filter_hit(&format!("ListenBrainz {desc} client label")) {
+            ui.add_space(12.0);
+            let resp = super::text_field(ui, tr!("settings-listenbrainz-client"), &mut app.listenbrainz_client, false, tr!("settings-listenbrainz-client-hint"));
+            if resp.changed() || resp.lost_focus() {
+                crate::listenbrainz::set_client(&app.listenbrainz_client);
+                if resp.lost_focus() {
+                    app.listenbrainz_client = crate::listenbrainz::client();
+                }
+            }
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                for preset in crate::listenbrainz::CLIENT_PRESETS {
+                    if pill(ui, preset, None, app.listenbrainz_client == *preset).clicked() {
+                        app.listenbrainz_client = (*preset).to_owned();
+                        crate::listenbrainz::set_client(preset);
+                    }
+                }
+            });
+            ui.add_space(12.0);
+        }
         if connect {
             app.listenbrainz_connect();
         }

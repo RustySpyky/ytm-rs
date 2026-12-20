@@ -4252,7 +4252,7 @@ impl Backend {
         let vd = self.api.visitor_data(false).await?;
         match innertube::hls_audio(&self.http(), video_id, &vd).await {
             Ok(s) => Ok(s),
-            Err(e) if needs_account(&e) => Err(e),
+            Err(e) if needs_account(&e) && !bot_check(&e) => Err(e),
             Err(e) => {
                 log::info!("visionOS player (HLS): {e:#}; retrying with new visitor data");
                 let vd = self.api.visitor_data(true).await?;
@@ -4265,9 +4265,10 @@ impl Backend {
         let vd = self.api.visitor_data(false).await?;
         match innertube::audio_stream(&self.http(), video_id, &vd, want).await {
             Ok(s) => Ok(s),
-            Err(e) if needs_account(&e) => Err(e),
+            Err(e) if needs_account(&e) && !bot_check(&e) => Err(e),
             Err(e) => {
                 // A stale/flagged visitor ID is the usual cause; retry once with a fresh one.
+                // A bot-check LOGIN_REQUIRED is that flag, not an account gate, so it retries too.
                 log::info!("visionOS player: {e:#}; retrying with new visitor data");
                 let vd = self.api.visitor_data(true).await?;
                 innertube::audio_stream(&self.http(), video_id, &vd, want).await

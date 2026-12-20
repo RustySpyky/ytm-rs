@@ -143,9 +143,9 @@ const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
 /// Apple's icon grid puts the body at about 80% of the canvas (824 of 1024 px); the other icons
 /// are full-bleed squares, so they shrink to this.
 const DOCK_BODY: u32 = 208;
-/// The classic icon's ghost is already padded inside its canvas (about 242 px of 256 wide), so it
-/// shrinks by 0.85 to land at the same visible width as the others.
-const CLASSIC_BODY: u32 = 218;
+/// The classic icon (Clyde, the orange ghost in headphones) is a full-bleed
+/// square like the other variants, so it shrinks to the same Dock body.
+const CLASSIC_BODY: u32 = DOCK_BODY;
 
 /// `img` shrunk to `body` px square and centered on a transparent canvas of its own size.
 fn inset(img: &image::RgbaImage, body: u32) -> image::RgbaImage {

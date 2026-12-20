@@ -45,6 +45,10 @@ pub struct Api {
     /// When reading the page last failed (unix seconds): offline, every call would
     /// otherwise fetch it again first.
     failed_at: std::sync::atomic::AtomicU64,
+    /// When a refusal last forced a fresh visitor ID (unix seconds): forced
+    /// refreshes are cooled down so a persistently refusing YouTube doesn't make
+    /// every song scrape the homepage again.
+    forced_at: std::sync::atomic::AtomicU64,
     /// A signed-in request was answered as signed out (see `take_signed_out`).
     signed_out: std::sync::atomic::AtomicBool,
     /// YouTube refuses the odd signed-in request (403) and takes it when sent again a
@@ -111,6 +115,7 @@ impl Api {
             checked: Default::default(),
             unavailable: Default::default(),
             failed_at: Default::default(),
+            forced_at: Default::default(),
             signed_out: Default::default(),
             paused_until: Default::default(),
             refusals: Default::default(),
@@ -295,7 +300,14 @@ impl Api {
         // Tor changes exit every ten minutes or so, so check about as often there.
         let refresh = if crate::proxy::can_switch_exit() { 9 * 60 } else { REFRESH.as_secs() };
         let unchecked = crate::proxy::active().resolve().is_some() && !self.checked.load(Relaxed);
-        let stale = unchecked || slot.as_ref().is_none_or(|w| fresh || now.saturating_sub(w.at) > refresh || w.visitor_data.is_empty());
+        // A forced refresh (a refusal blamed the visitor ID) at most once per
+        // cooldown; the retry then reuses the ID fetched moments ago.
+        const FORCED_COOLDOWN: u64 = 300;
+        let forced = fresh && now.saturating_sub(self.forced_at.load(Relaxed)) >= FORCED_COOLDOWN;
+        if forced {
+            self.forced_at.store(now, Relaxed);
+        }
+        let stale = unchecked || slot.as_ref().is_none_or(|w| forced || now.saturating_sub(w.at) > refresh || w.visitor_data.is_empty());
         let backing_off = now.saturating_sub(self.failed_at.load(Relaxed)) < 30;
         if stale && !(backing_off && !unchecked) {
             let mut switched = false;

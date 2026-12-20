@@ -137,6 +137,7 @@ struct Open {
 
 /// The UI's handle on the history.
 pub struct History {
+    dir: PathBuf,
     tx: Sender<Msg>,
     notes: Receiver<Note>,
     status: Arc<AudioStatus>,
@@ -157,7 +158,7 @@ impl History {
             .spawn(move || run(&dir, &writer_status, &rx, &note_tx))
             .inspect_err(|e| log::warn!("history: couldn't start its thread: {e}"))
             .ok();
-        Self { tx, notes, status, open: None, on, thread }
+        Self { dir: data_dir.to_owned(), tx, notes, status, open: None, on, thread }
     }
 
     /// Turned off, the play going on isn't kept either.
@@ -249,6 +250,12 @@ impl History {
         self.notes.try_recv().ok()
     }
 
+    /// Recently played songs from the local record, newest first, each song once.
+    /// Read on a second connection (WAL lets it run beside the writer).
+    pub fn recent(&self, limit: usize) -> Vec<crate::model::Track> {
+        recent(&self.dir, limit).unwrap_or_else(|e| { log::warn!("history: couldn't read recent plays: {e:#}"); Vec::new() })
+    }
+
     /// Forget every play kept (the one going on too).
     pub fn clear(&mut self) {
         self.open = None;
@@ -280,6 +287,40 @@ struct Row {
     since: u64,
     /// The heard time its row has.
     saved_ms: u64,
+}
+
+fn recent(dir: &Path, limit: usize) -> anyhow::Result<Vec<crate::model::Track>> {
+    let path = dir.join(FILE);
+    if !path.exists() { return Ok(Vec::new()); }
+    let db = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(Duration::from_secs(2))?;
+    let mut stmt = db.prepare(
+        "SELECT s.id, s.title, s.album_id, s.album, s.length_ms, s.art
+         FROM plays p JOIN songs s ON s.id = p.song_id
+         ORDER BY p.started_ms DESC, p.id DESC LIMIT ?1")?;
+    let rows = stmt.query_map([ (limit * 4) as i64 ], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?,
+            r.get::<_, Option<String>>(3)?, r.get::<_, Option<i64>>(4)?, r.get::<_, Option<String>>(5)?))
+    })?;
+    let mut seen = std::collections::HashSet::new();
+    let mut tracks = Vec::new();
+    let mut artists_stmt = db.prepare("SELECT artist_id, name FROM song_artists WHERE song_id = ?1 ORDER BY pos")?;
+    for row in rows {
+        let (id, title, album_id, album, length_ms, art) = row?;
+        if !seen.insert(id.clone()) { continue; }
+        let artists = artists_stmt.query_map([&id], |r| {
+            Ok(crate::model::Link { id: r.get(0)?, name: r.get(1)? })
+        })?.collect::<Result<Vec<_>, _>>()?;
+        tracks.push(crate::model::Track {
+            id, title, artists,
+            album: album.map(|name| crate::model::Link { id: album_id, name }),
+            duration: length_ms.filter(|&l| l > 0).map(|l| (l / 1000) as u32),
+            thumbs: art.map(|url| vec![crate::model::Thumb { url, width: 544, height: 544 }]).unwrap_or_default(),
+            ..Default::default()
+        });
+        if tracks.len() >= limit { break; }
+    }
+    Ok(tracks)
 }
 
 fn run(dir: &Path, status: &AudioStatus, rx: &Receiver<Msg>, notes: &Sender<Note>) {
@@ -857,6 +898,21 @@ mod tests {
             assert_eq!(std::fs::read(dir.join(BACKUP)).unwrap(), b"the backup");
             assert!(std::fs::read_dir(&dir).unwrap().all(|f| !f.unwrap().file_name().to_string_lossy().starts_with(DAMAGED)));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recent_is_newest_first_each_song_once() {
+        let dir = temp_dir();
+        {
+            let mut db = open(&dir).unwrap();
+            for (id, at) in [("a", 1), ("b", 2), ("a", 3)] {
+                begin(&mut db, &song(id), None, None, at).unwrap();
+            }
+        }
+        let tracks = recent(&dir, 10).unwrap();
+        assert_eq!(tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["a", "b"]);
+        assert_eq!(tracks[0].artists[0].name, "Artist");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

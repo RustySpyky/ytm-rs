@@ -2080,6 +2080,8 @@ impl App {
             }
             Page::Artist(id) => Some(Req::Artist(id.clone())),
             Page::Library(LibTab::History) if self.logged_in => Some(Req::History),
+            // Signed out, History is this computer's own record.
+            Page::Library(LibTab::History) => { self.history = Some(self.listening.recent(200)); None }
             Page::Library(LibTab::Uploads) if self.logged_in => Some(Req::Uploads),
             Page::Library(LibTab::Songs) => {
                 if self.logged_in {

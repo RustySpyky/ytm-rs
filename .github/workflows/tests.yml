@@ -8,7 +8,17 @@ on:
     paths-ignore: [README.md, docs/readme/**]
   push:
     branches: [main]
-    paths-ignore: [README.md, docs/readme/**]
+    # App/build paths only: docs/workflow/site-only pushes run nothing.
+    paths:
+      - "src/**"
+      - "assets/**"
+      - "locales/**"
+      - "vendor/**"
+      - "build.rs"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/scripts/**"
+      - ".github/labeler.yml"
   workflow_dispatch:
 
 permissions:
@@ -37,8 +47,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The same runners the release job builds on.
-        os: [windows-latest, ubuntu-22.04, macos-latest]
+        # Push to main: Linux only (fork-build covers Windows/macOS compile
+        # on the same push). PR/manual: full matrix.
+        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-22.04"]' || '["windows-latest", "ubuntu-22.04", "macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5

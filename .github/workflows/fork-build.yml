@@ -28,7 +28,7 @@ concurrency:
 jobs:
   macos:
     name: macos (aarch64)
-    runs-on: macos-latest
+    runs-on: macos-15
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:

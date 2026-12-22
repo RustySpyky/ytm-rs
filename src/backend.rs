@@ -4066,7 +4066,25 @@ impl Backend {
             // Age-restricted or Premium-only: only signed-in web players get it.
             Err(e) if needs_account(&e) => {
                 log::info!("{video_id} needs a signed-in player ({e:#})");
-                let session = self.api.account().ok_or_else(|| anyhow::anyhow!("sign in to play this song"))?;
+                let Some(session) = self.api.account() else {
+                    // Guest, and the fresh-visitor-ID retry already failed: a bot
+                    // check may be visionOS-specific, so iOS Producer gets a try
+                    // before the sign-in dead end. The original reason rides
+                    // along either way, so the log/toast says which gate it was.
+                    if bot_check(&e) && !self.refused(video_id, Source::IosProducer) {
+                        match self.resolve_from(Source::IosProducer, video_id, Want::Aac, cancel).await {
+                            Ok(s) => {
+                                log::info!("{video_id}: visionOS said {e}; iOS Producer plays it");
+                                return Ok((Source::IosProducer, s));
+                            }
+                            Err(ios) => {
+                                log::info!("{video_id}: iOS Producer can't play it either ({ios:#})");
+                                return Err(anyhow::anyhow!("sign in to play this song ({e:#}; iOS Producer: {ios:#})"));
+                            }
+                        }
+                    }
+                    return Err(anyhow::anyhow!("sign in to play this song ({e:#})"));
+                };
                 self.signed_in(&session, video_id, want, bot_check(&e), cancel).await
             }
             // visionOS answers the same for a video that's gone, one blocked where the
@@ -4405,7 +4423,7 @@ impl Backend {
             Err(e) if needs_account(&e) && !bot_check(&e) => Err(e),
             Err(e) => {
                 log::info!("visionOS player (HLS): {e:#}; retrying with new visitor data");
-                let vd = self.api.visitor_data(true).await?;
+                let vd = self.api.visitor_data_after_refusal(&vd).await?;
                 innertube::hls_audio(&self.http(), video_id, &vd).await
             }
         }
@@ -4420,7 +4438,7 @@ impl Backend {
                 // A stale/flagged visitor ID is the usual cause; retry once with a fresh one.
                 // A bot-check LOGIN_REQUIRED is that flag, not an account gate, so it retries too.
                 log::info!("visionOS player: {e:#}; retrying with new visitor data");
-                let vd = self.api.visitor_data(true).await?;
+                let vd = self.api.visitor_data_after_refusal(&vd).await?;
                 innertube::audio_stream(&self.http(), video_id, &vd, want).await
             }
         }
@@ -5980,9 +5998,20 @@ fn needs_account(e: &anyhow::Error) -> bool {
     msg.contains("LOGIN_REQUIRED") || msg.contains("Premium")
 }
 
+/// A guest `LOGIN_REQUIRED` that a fresh visitor ID may get past. YouTube words
+/// its bot check several ways ("confirm you're not a bot", "unusual traffic",
+/// "protect our community", a bare "sign in to play"), and only the first used
+/// to retry; the rest dead-ended as if an account were truly required. A clear
+/// age or Premium gate is the exception: no visitor ID opens those.
 fn bot_check(e: &anyhow::Error) -> bool {
     e.downcast_ref::<innertube::Refused>().is_some_and(|r| {
-        r.status == "LOGIN_REQUIRED" && r.reason.to_ascii_lowercase().contains("not a bot")
+        if r.status != "LOGIN_REQUIRED" {
+            return false;
+        }
+        let reason = r.reason.to_ascii_lowercase();
+        !["confirm your age", "age-restricted", "age restricted", "18+", "premium"]
+            .iter()
+            .any(|gate| reason.contains(gate))
     })
 }
 
@@ -6581,6 +6610,25 @@ mod resolve_tests {
         assert!(needs_account(&refused("LOGIN_REQUIRED", "Sign in to confirm your age")));
         assert!(!bot_check(&refused("LOGIN_REQUIRED", "Sign in to confirm your age")));
         assert!(bot_check(&refused("LOGIN_REQUIRED", "Sign in to confirm you’re not a bot")));
+        // The bot check's other wordings retry too, as does a bare sign-in ask.
+        for reason in [
+            "Sign in to confirm you're not a bot",
+            "We detected unusual traffic from your network",
+            "Sign in to help protect our community",
+            "Sign in to play this song",
+            "",
+        ] {
+            assert!(bot_check(&refused("LOGIN_REQUIRED", reason)), "{reason}");
+        }
+        // Clear account gates never retry on a fresh visitor ID.
+        for reason in [
+            "This video is age-restricted",
+            "Sign in to confirm your age",
+            "Only available to Music Premium members",
+        ] {
+            assert!(!bot_check(&refused("LOGIN_REQUIRED", reason)), "{reason}");
+        }
+        assert!(!bot_check(&refused("UNPLAYABLE", "Sign in to confirm you're not a bot")));
         assert!(!needs_account(&refused("ERROR", "This video is not available")));
         // Blocked where the user is: the signed-in player gets a try too (#373).
         let region = refused("UNPLAYABLE", "The uploader has not made this video available in your country");

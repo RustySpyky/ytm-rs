@@ -154,6 +154,14 @@ fn page_title(html: &str) -> Option<String> {
     (!title.is_empty()).then(|| title.chars().take(120).collect())
 }
 
+/// Whether a forced visitor-ID refresh reads the page now: at most once per
+/// cooldown, except when the cached ID is the one a refusal just blamed
+/// (`replacing`) — reusing that one would make the retry send it again.
+fn forced_refresh(fresh: bool, now: u64, forced_at: u64, cached: Option<&str>, replacing: Option<&str>) -> bool {
+    const FORCED_COOLDOWN: u64 = 300;
+    fresh && (replacing.is_some_and(|r| cached == Some(r)) || now.saturating_sub(forced_at) >= FORCED_COOLDOWN)
+}
+
 impl Api {
     pub fn new(data_dir: &Path) -> Self {
         let file = data_dir.join("ytmapi.json");
@@ -347,15 +355,17 @@ impl Api {
 
     /// The cached client version and visitor ID, read from music.youtube.com when
     /// missing, a day old, or `fresh` (a request was refused with the current ones).
-    async fn web(&self, fresh: bool) -> Web {
+    async fn web(&self, fresh: bool, replacing: Option<&str>) -> Web {
         let mut slot = self.web.lock().await;
         let now = crate::unix_secs();
         let refresh = refresh_secs();
         let unchecked = crate::proxy::active().resolve().is_some() && !self.checked.load(Relaxed);
         // A forced refresh (a refusal blamed the visitor ID) at most once per
-        // cooldown; the retry then reuses the ID fetched moments ago.
-        const FORCED_COOLDOWN: u64 = 300;
-        let forced = fresh && now.saturating_sub(self.forced_at.load(Relaxed)) >= FORCED_COOLDOWN;
+        // cooldown; the retry then reuses the ID fetched moments ago. Unless
+        // that ID is the very one just refused: then the cooldown would make
+        // the retry cosmetic, sending the refused ID again, so it is bypassed.
+        let cached = slot.as_ref().map(|w| w.visitor_data.as_str());
+        let forced = forced_refresh(fresh, now, self.forced_at.load(Relaxed), cached, replacing);
         if forced {
             self.forced_at.store(now, Relaxed);
         }
@@ -473,7 +483,7 @@ impl Api {
 
     /// An anonymous visitor ID (the visionOS player needs one too).
     pub async fn visitor_data(&self, fresh: bool) -> anyhow::Result<String> {
-        let mut w = self.web(fresh).await;
+        let mut w = self.web(fresh, None).await;
         // Only when a page stood in the app's (a challenge or a proxy's own): the network
         // failing would fail this too, only slower, after its retries.
         let page_failed = self.page_failed.load(Relaxed);
@@ -513,6 +523,48 @@ impl Api {
         }
         anyhow::ensure!(!w.visitor_data.is_empty(), "couldn't get a YouTube visitor ID");
         Ok(w.visitor_data)
+    }
+
+    /// A visitor ID other than `refused`, which a player just blamed for a
+    /// refusal: the page is re-read even inside the forced-refresh cooldown,
+    /// and if it hands back the same ID (or none), an anonymous API request
+    /// mints one instead. Only when both fail is `refused` returned, logged,
+    /// so the caller's other fallbacks still get their turn.
+    pub async fn visitor_data_after_refusal(&self, refused: &str) -> anyhow::Result<String> {
+        let w = self.web(true, Some(refused)).await;
+        if !w.visitor_data.is_empty() && w.visitor_data != refused {
+            log::info!("fresh visitor ID differs from the refused one");
+            return Ok(w.visitor_data);
+        }
+        // The page gave the refused ID back or none: clear it from the cache
+        // so the minting request goes out without it and is answered with a
+        // new one (`keep_visitor` stores it).
+        {
+            let mut slot = self.web.lock().await;
+            match slot.as_mut() {
+                Some(s) if s.visitor_data == refused => s.visitor_data.clear(),
+                Some(s) if !s.visitor_data.is_empty() => return Ok(s.visitor_data.clone()),
+                _ => {}
+            }
+        }
+        let got = self.call("music/get_search_suggestions", json!({ "input": "" }), false).await.map(|v| response_visitor(&v).unwrap_or_default().to_owned());
+        match got {
+            Ok(v) if !v.is_empty() && v != refused => {
+                log::info!("fresh visitor ID minted anonymously, differs from the refused one");
+                Ok(v)
+            }
+            got => {
+                if let Err(e) = &got {
+                    log::warn!("no new YouTube visitor ID, keeping the refused one: {e:#}");
+                } else {
+                    log::warn!("no new YouTube visitor ID, keeping the refused one");
+                }
+                if let Some(s) = self.web.lock().await.as_mut().filter(|s| s.visitor_data.is_empty()) {
+                    s.visitor_data = refused.to_owned();
+                }
+                Ok(refused.to_owned())
+            }
+        }
     }
 
     /// Keep the visitor ID an anonymous request was given when the page gave none, cached
@@ -634,7 +686,7 @@ impl Api {
     }
 
     async fn call_once(&self, endpoint: &str, body: &Value, account: Option<&Session>, fresh: bool) -> anyhow::Result<Value> {
-        let mut web = self.web(fresh).await;
+        let mut web = self.web(fresh, None).await;
         if account.is_some() {
             self.wait_if_paused().await;
             self.take_in_replaced();
@@ -993,6 +1045,19 @@ pub(crate) fn utc_offset_minutes() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_visitor_id_bypasses_the_forced_refresh_cooldown() {
+        // Inside the cooldown, an ordinary forced refresh reuses the cached ID.
+        assert!(!forced_refresh(true, 1_000, 900, Some("cached"), None));
+        // But when the cached ID is the one just refused, the page is re-read.
+        assert!(forced_refresh(true, 1_000, 900, Some("refused"), Some("refused")));
+        // A different cached ID is already a replacement; no re-read needed.
+        assert!(!forced_refresh(true, 1_000, 900, Some("newer"), Some("refused")));
+        // Past the cooldown it refreshes anyway; never when not forced.
+        assert!(forced_refresh(true, 1_300, 900, Some("cached"), None));
+        assert!(!forced_refresh(false, 9_999, 0, Some("refused"), Some("refused")));
+    }
 
     /// Only a short page that is none of the others counts as the region's "not available"
     /// stub: not Google's bot check, a consent page or an empty answer (#1100).

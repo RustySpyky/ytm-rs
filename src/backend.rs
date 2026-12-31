@@ -5961,14 +5961,21 @@ async fn ask_visionos<T, F: Future<Output = anyhow::Result<T>>>(ways: &'static c
     // Though another song may have left IPv6 since.
     let refused_over_ipv6 = |e: &anyhow::Error| switched && connection_refused(e) && matches!(came_over(e), Some(Over::V6 | Over::Unknown));
     let tried = ipv6_may_help(&e) && !refused_over_ipv6(&e);
+    let mut asked_ipv6 = false;
     if tried {
-        e = match ask_by(ways.try_ipv6().await, e, &ask).await {
+        let way = ways.try_ipv6().await;
+        asked_ipv6 = way.is_some();
+        e = match ask_by(way, e, &ask).await {
             Ok(found) => return Ok(found),
             Err(e) => e,
         };
     }
     let (slow, refused) = (timed_out(&e), refused_over_ipv6(&e));
-    if !again || (needs_account(&e) && !bot_check(&e)) && !refused {
+    // A bot check retries with a fresh visitor ID (the fork's guest fix),
+    // unless IPv6 was already asked and turned it down too: then the
+    // fallbacks after this player get their turn without another wait.
+    // A clear age/Premium gate never retries on a visitor ID.
+    if !again || (needs_account(&e) && (!bot_check(&e) || asked_ipv6)) && !refused {
         return Err(e);
     }
     // A stale/flagged visitor ID is the usual cause; retry once with a fresh one.

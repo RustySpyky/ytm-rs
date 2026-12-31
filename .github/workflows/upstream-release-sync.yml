@@ -77,7 +77,7 @@ jobs:
     name: macos (aarch64)
     needs: sync
     if: needs.sync.outputs.changed == 'true' || inputs.force_build
-    runs-on: macos-15
+    runs-on: macos-latest
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:

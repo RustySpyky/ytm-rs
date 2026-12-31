@@ -5963,8 +5963,12 @@ async fn ask_visionos<T, F: Future<Output = anyhow::Result<T>>>(ways: &'static c
     let tried = ipv6_may_help(&e) && !refused_over_ipv6(&e);
     let mut asked_ipv6 = false;
     if tried {
+        // Already let be (refused lately) counts as asked: no fresh-ID
+        // retry either. Just found unreachable does not: the retry is
+        // then the only anonymous trick left before the fallbacks.
+        let let_be = ways.ipv6_let_be();
         let way = ways.try_ipv6().await;
-        asked_ipv6 = way.is_some();
+        asked_ipv6 = way.is_some() || let_be;
         e = match ask_by(way, e, &ask).await {
             Ok(found) => return Ok(found),
             Err(e) => e,

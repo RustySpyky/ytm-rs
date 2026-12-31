@@ -486,6 +486,12 @@ impl Ways {
         *self.no_ipv6.lock().unwrap() = Some(Instant::now());
     }
 
+    /// IPv6 was no use lately (unreachable, or refused there), so it is
+    /// let be for a while (`try_ipv6` gives nothing meanwhile).
+    pub fn ipv6_let_be(&self) -> bool {
+        self.no_ipv6.lock().unwrap().is_some_and(|at| at.elapsed() < NO_IPV6_KEPT)
+    }
+
     /// Whether Google is reached over IPv6 alone now.
     pub fn over_ipv6(&'static self) -> bool {
         self.shared(|s| s.ipv6().is_some())

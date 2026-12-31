@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::locale::Locale;
-use crate::proxy::BotCheck;
+use crate::proxy::{BotCheck, Over};
 use crate::webmusic::{self, Session};
 
 const ORIGIN: &str = "https://music.youtube.com";
@@ -54,6 +54,9 @@ pub struct Api {
     /// The last page read failed at a page in the app's place (a short page or Google's
     /// bot check), not the network: an anonymous API request may still be answered.
     page_failed: std::sync::atomic::AtomicBool,
+    /// When the page was last asked for over IPv6, for one refused over IPv4 (unix
+    /// seconds, see `offered_over_ipv6`).
+    ipv6_asked: std::sync::atomic::AtomicU64,
     /// A signed-in request was answered as signed out (see `take_signed_out`).
     signed_out: std::sync::atomic::AtomicBool,
     /// YouTube refuses the odd signed-in request (403) and takes it when sent again a
@@ -144,6 +147,11 @@ fn response_visitor(v: &Value) -> Option<&str> {
     v["responseContext"]["visitorData"].as_str().filter(|s| !s.is_empty())
 }
 
+/// The account's `datasyncId` from InnerTube's `responseContext`, when present.
+fn response_datasync(v: &Value) -> Option<&str> {
+    v["responseContext"]["datasyncId"].as_str().filter(|s| !s.is_empty())
+}
+
 /// What a page's `<title>` says, trimmed and cut to 120 characters.
 fn page_title(html: &str) -> Option<String> {
     let lower = html.to_ascii_lowercase();
@@ -177,6 +185,7 @@ impl Api {
             failed_at: Default::default(),
             forced_at: Default::default(),
             page_failed: Default::default(),
+            ipv6_asked: Default::default(),
             signed_out: Default::default(),
             paused_until: Default::default(),
             refusals: Default::default(),
@@ -332,7 +341,7 @@ impl Api {
         let ms = 5_000 << (n - RUN).min(3);
         let until = crate::unix_ms() + ms;
         if self.paused_until.fetch_max(until, Relaxed) < until {
-            log::info!("{endpoint}: YouTube Music is limiting this account's requests; pausing them for {} s", ms / 1000);
+            log::info!("{endpoint}: YouTube Music keeps refusing signed-in requests (HTTP 403), whether for the account or for this connection; pausing them for {} s", ms / 1000);
         }
     }
 
@@ -374,7 +383,16 @@ impl Api {
         if stale && !(backing_off && !unchecked) {
             let mut switched = false;
             loop {
-                match self.read_web().await {
+                let mut over = Over::Unknown;
+                let read = self.read_web(&mut over).await;
+                if let Err(e) = &read
+                    && (e.is::<Unavailable>() || e.is::<BotCheck>())
+                    && self.offered_over_ipv6(over).await
+                {
+                    log::info!("{e:#}; over IPv6 it's the app's own page");
+                    continue;
+                }
+                match read {
                     Ok(w) => {
                         let _ = std::fs::write(&self.file, serde_json::to_vec(&w).unwrap_or_default());
                         *slot = Some(w);
@@ -415,6 +433,24 @@ impl Api {
         slot.clone().unwrap_or_else(|| Web { version: FALLBACK_VERSION.into(), ..Default::default() })
     }
 
+    /// Whether the page is the app's own over IPv6, where it was the "not available" stub or
+    /// the bot check `over` IPv4: those are the address's, which behind a VPN many people
+    /// share. The app goes that way from here on then. Asked once in about ten minutes:
+    /// where YouTube Music isn't offered, the stub is the honest answer over both.
+    async fn offered_over_ipv6(&self, over: Over) -> bool {
+        let now = crate::unix_secs();
+        if !matches!(over, Over::V4 | Over::Unknown) || now.saturating_sub(self.ipv6_asked.load(Relaxed)) < KEPT_VISITOR_RETRY {
+            return false;
+        }
+        let Some(ipv6) = crate::proxy::ways().try_ipv6().await else { return false };
+        self.ipv6_asked.store(now, Relaxed);
+        let offered = offered_through(&ipv6.client()).await;
+        if offered {
+            ipv6.keep();
+        }
+        offered
+    }
+
     /// Reading the page failed just now; `page`: at a page in the app's place, not the
     /// network. Tried again in 30 s, or with a visitor ID kept, in about ten minutes:
     /// sooner, a page that keeps failing would hold every request up every 30 s.
@@ -439,7 +475,8 @@ impl Api {
         *slot = Some(w);
     }
 
-    async fn read_web(&self) -> anyhow::Result<Web> {
+    /// `over`: set to what the page came over.
+    async fn read_web(&self, over: &mut Over) -> anyhow::Result<Web> {
         let resp = crate::proxy::http()
             .get(ORIGIN)
             .header("User-Agent", webmusic::UA)
@@ -449,8 +486,9 @@ impl Api {
             .timeout(Duration::from_secs(20))
             .send()
             .await
-            .map_err(sent)?
-            .error_for_status()?;
+            .map_err(sent)?;
+        *over = Over::of(resp.remote_addr());
+        let resp = resp.error_for_status()?;
         let consent = resp.url().host_str().is_some_and(|h| h.starts_with("consent."));
         // For the log: where the page came from, without its query (it may carry tokens).
         let (status, host, path) = (resp.status(), resp.url().host_str().unwrap_or_default().to_owned(), resp.url().path().to_owned());
@@ -836,26 +874,161 @@ impl Api {
             .await?;
         let set_cookies: Vec<String> = resp.headers().get_all("set-cookie").iter().filter_map(|c| c.to_str().ok().map(str::to_owned)).collect();
         // Checking the current session: keep what Google replaced while answering.
-        if let Some(a) = self.account().filter(|a| a.cookie == cookie) {
-            self.keep(&a, set_cookies.iter().map(String::as_str));
+        let checking = self.account().filter(|a| a.cookie == cookie);
+        if let Some(a) = &checking {
+            self.keep(a, set_cookies.iter().map(String::as_str));
         }
         let html = resp.error_for_status()?.text().await?;
-        anyhow::ensure!(html.contains("\"USER_SESSION_ID\":\""), NotSignedIn);
-        // `datasyncId` is "<page>||<user>" for a brand channel and "<user>||" for the
-        // account's own channel; requests for a brand channel name it in X-Goog-PageId.
-        let datasync = between(&html, "\"datasyncId\":\"", "\"").and_then(|d| d.split_once("||"));
-        let page_id = datasync.and_then(|(page, user)| (!user.is_empty()).then(|| page.to_owned()));
-        let user = datasync.map(|(page, user)| if user.is_empty() { page } else { user }).filter(|u| !u.is_empty()).map(str::to_owned);
+        let has_marker = html.contains("\"USER_SESSION_ID\":\"");
+        let html_datasync = between(&html, "\"datasyncId\":\"", "\"");
+        let (page_id, user) = html_datasync.map(parse_datasync_id).unwrap_or((None, None));
         let session_index = between(&html, "\"SESSION_INDEX\":\"", "\"").and_then(|s| s.parse().ok()).unwrap_or(0);
+        let html_visitor = between(&html, "\"VISITOR_DATA\":\"", "\"").filter(|v| !v.is_empty()).map(str::to_owned);
         let mut session = Session::new(cookie.to_owned(), session_index, page_id);
-        // Keep any cookies Google rotated in this response on a brand-new sign-in too.
-        if let Some(updated) = session.updated(set_cookies.iter().map(String::as_str)) {
-            session = updated;
+        session.visitor_data = html_visitor;
+        session.user = user;
+        let (menu_check, menu_visitor, menu_datasync, menu_error) = if has_marker {
+            (None, None, None, None)
+        } else {
+            // The results page doesn't always carry `USER_SESSION_ID` for a signed-in
+            // session (#1352); ask YouTube Music's account menu before rejecting it.
+            if let Some(updated) = session.updated(set_cookies.iter().map(String::as_str)) {
+                session = updated;
+            }
+            let (check, visitor, datasync, error) = check_menu(&session, &crate::proxy::http()).await;
+            (Some(check), visitor, datasync, error)
+        };
+        let menu_cookies = session.take_replaced();
+        if let Some(a) = &checking
+            && !menu_cookies.is_empty()
+        {
+            self.keep(a, menu_cookies.iter().map(String::as_str));
+        }
+        match cookie_check(has_marker, menu_check) {
+            CookieCheck::ResultsPage => {
+                // Keep any cookies Google rotated in this response on a brand-new sign-in too.
+                if let Some(updated) = session.updated(set_cookies.iter().map(String::as_str)) {
+                    session = updated;
+                }
+            }
+            CookieCheck::AccountMenu => {
+                if let Some(updated) = session.updated(menu_cookies.iter().map(String::as_str)) {
+                    session = updated;
+                }
+                session.visitor_data = session.visitor_data.or(menu_visitor);
+                if session.user.is_none() {
+                    let (page_id, user) = merge_datasync(html_datasync, menu_datasync.as_deref());
+                    if user.is_some() {
+                        session = session.on_channel(page_id);
+                        session.user = user;
+                    }
+                }
+                log::info!("results page had no USER_SESSION_ID; confirmed sign-in via account menu");
+            }
+            CookieCheck::NotSignedIn => anyhow::bail!(NotSignedIn),
+            CookieCheck::Error => match menu_error {
+                Some(e) => return Err(e),
+                None => anyhow::bail!("account menu fallback returned no account menu"),
+            },
         }
         anyhow::ensure!(session.has_auth_cookie(), crate::tr!("backend-cookie-no-sapisid"));
-        session.visitor_data = between(&html, "\"VISITOR_DATA\":\"", "\"").filter(|v| !v.is_empty()).map(str::to_owned);
-        session.user = user;
         Ok(session)
+    }
+}
+
+/// Parse YouTube's `datasyncId` (`"<page>||<user>"` for a brand channel, `"<user>||"`
+/// for the account's own channel) into `(page_id, user)`. Requests for a brand channel
+/// name it in `X-Goog-PageId`.
+fn parse_datasync_id(raw: &str) -> (Option<String>, Option<String>) {
+    let Some((page, user)) = raw.split_once("||") else {
+        return (None, None);
+    };
+    let page_id = (!user.is_empty()).then(|| page.to_owned());
+    let user = Some(if user.is_empty() { page } else { user }).filter(|u| !u.is_empty()).map(str::to_owned);
+    (page_id, user)
+}
+
+/// Prefer the results page's `datasyncId`; fall back to the account menu's
+/// `responseContext.datasyncId` when the results page had none.
+fn merge_datasync(html_raw: Option<&str>, menu_raw: Option<&str>) -> (Option<String>, Option<String>) {
+    let html = html_raw.map(parse_datasync_id).unwrap_or((None, None));
+    if html.1.is_some() {
+        html
+    } else {
+        menu_raw.map(parse_datasync_id).unwrap_or((None, None))
+    }
+}
+
+/// Outcome of the fallback `account/account_menu` request when the results page lacked
+/// `USER_SESSION_ID`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuCheck {
+    /// The account menu carried `activeAccountHeaderRenderer`.
+    SignedIn,
+    /// The account menu had no `activeAccountHeaderRenderer`.
+    SignedOut,
+    /// The reply wasn't an account menu at all.
+    NotAnAccountMenu,
+    /// The request was rejected with HTTP 401.
+    Unauthorized,
+    /// The cookies have no SAPISID, so the menu can't be asked.
+    NoAuthCookie,
+    /// Any other request failure (timeout, 429, 5xx, network error).
+    Failed,
+}
+
+/// Ask YouTube Music's account menu whether `session` is signed in: the outcome, the
+/// reply's visitor data and raw `datasyncId`, and the error if the request failed.
+async fn check_menu(session: &Session, http: &reqwest::Client) -> (MenuCheck, Option<String>, Option<String>, Option<anyhow::Error>) {
+    if !session.has_auth_cookie() {
+        return (MenuCheck::NoAuthCookie, None, None, None);
+    }
+    match session.account_menu(http).await {
+        Ok(menu) => {
+            let check = match webmusic::menu_signed_in(&menu) {
+                Some(true) => MenuCheck::SignedIn,
+                Some(false) => MenuCheck::SignedOut,
+                None => MenuCheck::NotAnAccountMenu,
+            };
+            (check, response_visitor(&menu).map(str::to_owned), response_datasync(&menu).map(str::to_owned), None)
+        }
+        Err(e) => (menu_error_kind(&e), None, None, Some(e)),
+    }
+}
+
+/// Classify a failed `account/account_menu` request: only HTTP 401 means signed out.
+fn menu_error_kind(e: &anyhow::Error) -> MenuCheck {
+    if e.downcast_ref::<reqwest::Error>().and_then(reqwest::Error::status) == Some(reqwest::StatusCode::UNAUTHORIZED) {
+        MenuCheck::Unauthorized
+    } else {
+        MenuCheck::Failed
+    }
+}
+
+/// How [`Api::session_from_cookie`] decided whether a cookie is signed in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CookieCheck {
+    /// The youtube.com results page carried `USER_SESSION_ID`.
+    ResultsPage,
+    /// The results page lacked `USER_SESSION_ID`, but YouTube Music's account menu confirmed sign-in.
+    AccountMenu,
+    /// Confirmed signed out (signed-out menu, HTTP 401 or cookies without SAPISID).
+    NotSignedIn,
+    /// Fallback couldn't decide; propagate as an ordinary error so `check_session` won't sign out.
+    Error,
+}
+
+/// The results page's own marker is enough; only when it's missing does YouTube Music's
+/// account menu decide. A failed or unrecognized reply is an error, not proof of sign-out.
+fn cookie_check(has_marker: bool, menu: Option<MenuCheck>) -> CookieCheck {
+    if has_marker {
+        CookieCheck::ResultsPage
+    } else {
+        match menu {
+            Some(MenuCheck::SignedIn) => CookieCheck::AccountMenu,
+            Some(MenuCheck::SignedOut | MenuCheck::Unauthorized | MenuCheck::NoAuthCookie) => CookieCheck::NotSignedIn,
+            Some(MenuCheck::NotAnAccountMenu | MenuCheck::Failed) | None => CookieCheck::Error,
+        }
     }
 }
 
@@ -1264,6 +1437,122 @@ mod tests {
         assert_eq!(between(html, "\"INNERTUBE_CLIENT_VERSION\":\"", "\""), Some("1.20261006.10.00"));
         assert_eq!(between(html, "\"VISITOR_DATA\":\"", "\""), Some("Cgt4eXo%3D"));
         assert_eq!(between(html, "\"MISSING\":\"", "\""), None);
+    }
+
+    async fn menu_status_error(status: u16) -> anyhow::Error {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf).await;
+            let resp = format!("HTTP/1.1 {status} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = stream.write_all(resp.as_bytes()).await;
+        });
+        let err = reqwest::Client::new()
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap_err();
+        server.await.unwrap();
+        anyhow::Error::new(err)
+    }
+
+    #[test]
+    fn cookie_check_keeps_results_page_marker() {
+        assert_eq!(cookie_check(true, None), CookieCheck::ResultsPage);
+        assert_eq!(cookie_check(true, Some(MenuCheck::SignedOut)), CookieCheck::ResultsPage);
+        assert_eq!(cookie_check(true, Some(MenuCheck::Unauthorized)), CookieCheck::ResultsPage);
+        assert_eq!(cookie_check(true, Some(MenuCheck::Failed)), CookieCheck::ResultsPage);
+    }
+
+    #[test]
+    fn cookie_check_menu_signed_in() {
+        assert_eq!(cookie_check(false, Some(MenuCheck::SignedIn)), CookieCheck::AccountMenu);
+    }
+
+    #[test]
+    fn cookie_check_menu_signed_out() {
+        assert_eq!(cookie_check(false, Some(MenuCheck::SignedOut)), CookieCheck::NotSignedIn);
+    }
+
+    #[test]
+    fn cookie_check_menu_not_an_account_menu() {
+        assert_eq!(cookie_check(false, Some(MenuCheck::NotAnAccountMenu)), CookieCheck::Error);
+        assert_eq!(cookie_check(false, None), CookieCheck::Error);
+    }
+
+    #[tokio::test]
+    async fn cookie_check_menu_unauthorized() {
+        let err = menu_status_error(401).await;
+        let kind = menu_error_kind(&err);
+        assert_eq!(kind, MenuCheck::Unauthorized);
+        assert_eq!(cookie_check(false, Some(kind)), CookieCheck::NotSignedIn);
+    }
+
+    #[tokio::test]
+    async fn cookie_check_menu_no_auth_cookie() {
+        let session = Session::new("SID=x; HSID=y".to_owned(), 0, None);
+        let (check, _, _, error) = check_menu(&session, &reqwest::Client::new()).await;
+        assert_eq!(check, MenuCheck::NoAuthCookie);
+        assert!(error.is_none());
+        assert_eq!(cookie_check(false, Some(check)), CookieCheck::NotSignedIn);
+    }
+
+    #[tokio::test]
+    async fn cookie_check_menu_other_failure() {
+        for status in [429, 500, 503] {
+            let err = menu_status_error(status).await;
+            let kind = menu_error_kind(&err);
+            assert_eq!(kind, MenuCheck::Failed, "status {status}");
+            assert_eq!(cookie_check(false, Some(kind)), CookieCheck::Error, "status {status}");
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((_stream, _)) = listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+        let err = anyhow::Error::new(
+            reqwest::Client::new()
+                .get(format!("http://{addr}/"))
+                .timeout(Duration::from_millis(100))
+                .send()
+                .await
+                .unwrap_err(),
+        );
+        assert!(err.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_timeout));
+        let kind = menu_error_kind(&err);
+        assert_eq!(kind, MenuCheck::Failed);
+        assert_eq!(cookie_check(false, Some(kind)), CookieCheck::Error);
+        server.abort();
+    }
+
+    #[test]
+    fn datasync_id_parsing_and_merge_precedence() {
+        assert_eq!(parse_datasync_id("111||222"), (Some("111".into()), Some("222".into())));
+        assert_eq!(parse_datasync_id("222||"), (None, Some("222".into())));
+        assert_eq!(parse_datasync_id("no-separator"), (None, None));
+        assert_eq!(parse_datasync_id("||"), (None, None));
+        assert_eq!(parse_datasync_id(""), (None, None));
+
+        // Results page wins when it has a valid datasyncId (even own channel with no page_id).
+        assert_eq!(merge_datasync(Some("111||222"), Some("333||444")), (Some("111".into()), Some("222".into())));
+        assert_eq!(merge_datasync(Some("222||"), Some("333||444")), (None, Some("222".into())));
+        // Account menu fills in when the results page has none or an unusable value.
+        assert_eq!(merge_datasync(None, Some("333||444")), (Some("333".into()), Some("444".into())));
+        assert_eq!(merge_datasync(None, Some("444||")), (None, Some("444".into())));
+        assert_eq!(merge_datasync(Some("invalid"), Some("333||444")), (Some("333".into()), Some("444".into())));
+        assert_eq!(merge_datasync(None, None), (None, None));
+
+        let v = json!({"responseContext": {"datasyncId": "333||444"}});
+        assert_eq!(response_datasync(&v), Some("333||444"));
+        assert_eq!(response_datasync(&json!({"responseContext": {"datasyncId": ""}})), None);
+        assert_eq!(response_datasync(&json!({"responseContext": {}})), None);
     }
 
     #[test]

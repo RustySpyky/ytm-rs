@@ -25,8 +25,15 @@ extra-shortcuts-focused = Only while this window is in front
 extra-shortcuts-focused-desc = When another app is in front, it gets these keys instead. Show or hide the window still works.
 themes-installed = Installed
 themes-remove = Remove
+# On an installed theme's card.
+themes-update-available = Update available
 themes-import = Import theme file
-themes-top = Top themes from the community
+themes-community = Themes from the community
+# The two lists of them: the most downloaded and the newest.
+themes-popular = Popular
+themes-new = New
+themes-show-more = Show more
+themes-all-installed = You already have all of these.
 themes-browse = Browse all themes
 themes-downloads =
     { $count ->
@@ -34,9 +41,46 @@ themes-downloads =
        *[other] { $count } downloads
     }
 themes-by-and-downloads = by { $name } · { $downloads }
+# { $age }: how long a theme has been out, one of the themes-age- messages.
+themes-by-and-age = by { $name } · { $age }
+themes-age-today = today
+themes-age-yesterday = yesterday
+themes-age-days =
+    { $count ->
+        [one] { $count } day ago
+       *[other] { $count } days ago
+    }
+themes-age-weeks =
+    { $count ->
+        [one] { $count } week ago
+       *[other] { $count } weeks ago
+    }
+themes-age-months =
+    { $count ->
+        [one] { $count } month ago
+       *[other] { $count } months ago
+    }
+themes-age-years =
+    { $count ->
+        [one] { $count } year ago
+       *[other] { $count } years ago
+    }
 themes-link-install = Install this theme
 themes-applied = Theme { $name } applied
 themes-installed-toast = Installed { $name }
+themes-updated = { $name } is up to date
+themes-updated-several =
+    { $count ->
+        [one] { $count } theme is up to date
+       *[other] { $count } themes are up to date
+    }
+# { $reason }: a sentence saying why, one of the themes-failed- messages.
+themes-update-failed = Couldn't update { $name }. { $reason }
+themes-update-failed-several =
+    { $count ->
+        [one] Couldn't update { $count } theme. { $reason }
+       *[other] Couldn't update { $count } themes. { $reason }
+    }
 themes-removed = Removed { $name }
 themes-remove-failed = Couldn't remove { $name }
 themes-already-included = { $name } is already included

@@ -16,10 +16,10 @@ use sha1::{Digest, Sha1};
 
 use crate::innertube::{Stream, Want};
 use crate::locale::ENGLISH;
-use crate::jsc::Solver;
+use crate::jsc::{Player, Script, Solver};
 
 pub const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
-const VERSION: &str = "1.20260707.12.00";
+pub const VERSION: &str = "1.20260707.12.00";
 
 /// `resp` if it succeeded; otherwise its status with the start of what the server said,
 /// which says why (a bare status doesn't).
@@ -411,11 +411,16 @@ impl Session {
         }
     }
 
+    /// YouTube Music's account menu (`account/account_menu`), signed in as this session.
+    pub async fn account_menu(&self, http: &reqwest::Client) -> anyhow::Result<Value> {
+        let body = json!({"context": {"client": {"clientName": "WEB_REMIX", "clientVersion": VERSION, "hl": ENGLISH.hl, "gl": ENGLISH.gl}}});
+        self.post(http, "https://music.youtube.com", "account/account_menu", ("67", VERSION, UA), body).await
+    }
+
     /// Whether the account has YouTube Music Premium, from its account menu on
     /// music.youtube.com (`music_premium_in_menu`).
     async fn has_music_premium(&self, http: &reqwest::Client) -> anyhow::Result<bool> {
-        let body = json!({"context": {"client": {"clientName": "WEB_REMIX", "clientVersion": VERSION, "hl": ENGLISH.hl, "gl": ENGLISH.gl}}});
-        let resp = self.post(http, "https://music.youtube.com", "account/account_menu", ("67", VERSION, UA), body).await?;
+        let resp = self.account_menu(http).await?;
         music_premium_in_menu(&resp).ok_or_else(|| anyhow::anyhow!("no account menu"))
     }
 
@@ -440,6 +445,7 @@ impl Session {
             return Err(crate::innertube::Refused {
                 status: status["status"].as_str().unwrap_or("UNPLAYABLE").to_owned(),
                 reason: status["reason"].as_str().unwrap_or("no reason given").to_owned(),
+                over: crate::proxy::Over::Unknown,
             }
             .into());
         }
@@ -453,13 +459,13 @@ impl Session {
     /// (~5 s, once for each version); that's bounded by the download's read timeout and
     /// the solver's own time limit, and a failure isn't retried for 10 minutes.
     pub async fn feed(&self, http: &reqwest::Client, solver: &Solver, video_id: &str) -> anyhow::Result<Option<Feed>> {
-        let player = solver.player(http).await?;
+        let player = solver.player(http, Script::Web).await?;
         feed_of(&self.player(http, video_id, player.sts).await?)
     }
 
     /// The stream `pick_format` takes for `want`.
     pub async fn audio_stream(&self, http: &reqwest::Client, solver: &Solver, video_id: &str, want: Want) -> anyhow::Result<Audio> {
-        let player = solver.player(http).await?;
+        let player = solver.player(http, Script::Web).await?;
         let resp = self.player(http, video_id, player.sts).await?;
         if let Some(feed) = feed_of(&resp)? {
             return Ok(Audio::Feed(feed));
@@ -467,36 +473,42 @@ impl Session {
         let formats = resp["streamingData"]["adaptiveFormats"].as_array().map(Vec::as_slice).unwrap_or_default();
         let f = pick_format(formats, want).ok_or_else(|| anyhow::anyhow!("no audio stream in web player response"))?;
         log::info!("web music: {video_id} itag {} ({} kbps)", f["itag"], f["bitrate"].as_u64().unwrap_or(0) / 1000);
-        let size = f["contentLength"].as_str().and_then(|s| s.parse().ok()).ok_or_else(|| anyhow::anyhow!("unknown stream size"))?;
-        let duration_ms = f["approxDurationMs"].as_str().and_then(|d| d.parse().ok()).unwrap_or(0);
-        let loudness_db = crate::innertube::loudness(&resp, f);
-
-        // Either a plain URL, or `signatureCipher` = s=<challenge>&sp=<param>&url=<url>.
-        let (raw, cipher) = match f["url"].as_str() {
-            Some(u) => (u.to_owned(), None),
-            None => {
-                let c = f["signatureCipher"].as_str().ok_or_else(|| anyhow::anyhow!("format has no URL"))?;
-                let q: Vec<(String, String)> = Url::parse(&format!("http://x/?{c}"))?.query_pairs().into_owned().collect();
-                let get = |k: &str| q.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone());
-                let url = get("url").ok_or_else(|| anyhow::anyhow!("cipher has no url"))?;
-                let s = get("s").ok_or_else(|| anyhow::anyhow!("cipher has no signature"))?;
-                (url, Some((s, get("sp").unwrap_or_else(|| "signature".into()))))
-            }
-        };
-        let mut url = Url::parse(&raw)?;
-        let mut pairs: Vec<(String, String)> = url.query_pairs().into_owned().collect();
-        let n = pairs.iter().find(|(k, _)| k == "n").map(|(_, v)| v.clone());
-        let (n_out, sig_out) = solver.solve(&player, n, cipher.as_ref().map(|(s, _)| s.clone())).await?;
-        if let Some(n) = n_out {
-            pairs.iter_mut().filter(|(k, _)| k == "n").for_each(|(_, v)| *v = n.clone());
-        }
-        if let (Some(sig), Some((_, sp))) = (sig_out, cipher) {
-            pairs.push((sp, sig));
-        }
-        url.query_pairs_mut().clear().extend_pairs(pairs);
-        let (itag, bitrate) = (f["itag"].as_u64().unwrap_or(0) as u32, crate::innertube::bitrate(f));
-        Ok(Audio::YouTube(Stream { url: url.into(), size, duration_ms, loudness_db, opus: is_opus(f), itag, bitrate }))
+        Ok(Audio::YouTube(solved(solver, &player, &resp, f).await?))
     }
+}
+
+/// The stream of `resp`'s format `f`, the challenges on its URL solved with `player`, the
+/// one `resp` was asked for with.
+pub async fn solved(solver: &Solver, player: &Player, resp: &Value, f: &Value) -> anyhow::Result<Stream> {
+    let size = f["contentLength"].as_str().and_then(|s| s.parse().ok()).ok_or_else(|| anyhow::anyhow!("unknown stream size"))?;
+    let duration_ms = f["approxDurationMs"].as_str().and_then(|d| d.parse().ok()).unwrap_or(0);
+    let loudness_db = crate::innertube::loudness(resp, f);
+
+    // Either a plain URL, or `signatureCipher` = s=<challenge>&sp=<param>&url=<url>.
+    let (raw, cipher) = match f["url"].as_str() {
+        Some(u) => (u.to_owned(), None),
+        None => {
+            let c = f["signatureCipher"].as_str().ok_or_else(|| anyhow::anyhow!("format has no URL"))?;
+            let q: Vec<(String, String)> = Url::parse(&format!("http://x/?{c}"))?.query_pairs().into_owned().collect();
+            let get = |k: &str| q.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone());
+            let url = get("url").ok_or_else(|| anyhow::anyhow!("cipher has no url"))?;
+            let s = get("s").ok_or_else(|| anyhow::anyhow!("cipher has no signature"))?;
+            (url, Some((s, get("sp").unwrap_or_else(|| "signature".into()))))
+        }
+    };
+    let mut url = Url::parse(&raw)?;
+    let mut pairs: Vec<(String, String)> = url.query_pairs().into_owned().collect();
+    let n = pairs.iter().find(|(k, _)| k == "n").map(|(_, v)| v.clone());
+    let (n_out, sig_out) = solver.solve(player, n, cipher.as_ref().map(|(s, _)| s.clone())).await?;
+    if let Some(n) = n_out {
+        pairs.iter_mut().filter(|(k, _)| k == "n").for_each(|(_, v)| *v = n.clone());
+    }
+    if let (Some(sig), Some((_, sp))) = (sig_out, cipher) {
+        pairs.push((sp, sig));
+    }
+    url.query_pairs_mut().clear().extend_pairs(pairs);
+    let (itag, bitrate) = (f["itag"].as_u64().unwrap_or(0) as u32, crate::innertube::bitrate(f));
+    Ok(Stream { url: url.into(), size, duration_ms, loudness_db, opus: is_opus(f), itag, bitrate })
 }
 
 pub enum Audio {
@@ -521,6 +533,36 @@ pub enum PremiumFrom {
     Music,
 }
 
+fn find_all<'a>(v: &'a Value, key: &str) -> Vec<&'a Value> {
+    fn walk<'a>(v: &'a Value, key: &str, out: &mut Vec<&'a Value>) {
+        match v {
+            Value::Object(o) => {
+                for (k, v) in o {
+                    if k == key {
+                        out.push(v);
+                    }
+                    walk(v, key, out);
+                }
+            }
+            Value::Array(a) => a.iter().for_each(|v| walk(v, key, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(v, key, &mut out);
+    out
+}
+
+/// Whether YouTube Music's account menu (`account/account_menu`) is for a signed-in
+/// account: signed-in menus carry `activeAccountHeaderRenderer`, signed-out ones do not.
+/// `None` when `menu` isn't an account menu at all.
+pub fn menu_signed_in(menu: &Value) -> Option<bool> {
+    if find_all(menu, "multiPageMenuRenderer").is_empty() {
+        return None;
+    }
+    Some(!find_all(menu, "activeAccountHeaderRenderer").is_empty())
+}
+
 /// Whether YouTube Music's account menu (`account/account_menu`) is a member's: signed
 /// in, with no "Get Music Premium" entry (icon `UNLIMITED`, browse id `SPunlimited`,
 /// `/music_premium`) and with "Paid memberships" (icon `MONETIZATION_ON`, browse id
@@ -528,37 +570,15 @@ pub enum PremiumFrom {
 /// translated titles. Both are asked for: a country without Music Premium offers no
 /// upgrade either. `None` when `menu` isn't an account menu at all.
 fn music_premium_in_menu(menu: &Value) -> Option<bool> {
-    fn all<'a>(v: &'a Value, key: &str, out: &mut Vec<&'a Value>) {
-        match v {
-            Value::Object(o) => {
-                for (k, v) in o {
-                    if k == key {
-                        out.push(v);
-                    }
-                    all(v, key, out);
-                }
-            }
-            Value::Array(a) => a.iter().for_each(|v| all(v, key, out)),
-            _ => {}
-        }
-    }
-    let find = |key: &str| {
-        let mut out = Vec::new();
-        all(menu, key, &mut out);
-        out
-    };
-    if find("multiPageMenuRenderer").is_empty() {
-        return None;
-    }
-    if find("activeAccountHeaderRenderer").is_empty() {
+    if !menu_signed_in(menu)? {
         return Some(false);
     }
-    let links = find("compactLinkRenderer");
+    let links = find_all(menu, "compactLinkRenderer");
     let icon = |icon: &str| links.iter().any(|l| l["icon"]["iconType"] == icon);
-    let browse = find("browseEndpoint");
+    let browse = find_all(menu, "browseEndpoint");
     let page = |id: &str, path: &str| {
         browse.iter().any(|b| b["browseId"] == id || b["canonicalBaseUrl"].as_str().is_some_and(|u| u.starts_with(path)))
-            || find("url").iter().any(|u| u.as_str().is_some_and(|u| u.contains(path)))
+            || find_all(menu, "url").iter().any(|u| u.as_str().is_some_and(|u| u.contains(path)))
     };
     let upgrade = icon("UNLIMITED") || page("SPunlimited", "/music_premium");
     let member = icon("MONETIZATION_ON") || page("SPmemberships", "/paid_memberships");
@@ -599,7 +619,7 @@ fn feed_of(resp: &Value) -> anyhow::Result<Option<Feed>> {
 /// (AAC-LC, ~256 kbps); 251 and 140 are the ~128 kbps pair. Opus sounds better at the
 /// same bitrate, but 256 kbps of either beats 128 of the other, to play. A download
 /// takes the format it's saved in first: AAC only for an .m4a, Opus first for an .opus.
-fn pick_format(formats: &[Value], want: Want) -> Option<&Value> {
+pub fn pick_format(formats: &[Value], want: Want) -> Option<&Value> {
     let itags: &[u64] = match want {
         Want::Play => &[774, 141, 251, 140, 139],
         Want::Aac => &[141, 140, 139],
@@ -678,6 +698,17 @@ mod tests {
         assert_eq!(music_premium_in_menu(&account_menu(false, &[MEMBERSHIPS])), Some(false));
         // Not an account menu.
         assert_eq!(music_premium_in_menu(&json!({"responseContext": {}})), None);
+    }
+
+    #[test]
+    fn signed_in_is_read_from_the_account_menu() {
+        const SETTINGS: (&str, &str, &str) = ("SETTINGS", "", "");
+        assert_eq!(menu_signed_in(&account_menu(true, &[SETTINGS])), Some(true));
+        assert_eq!(menu_signed_in(&account_menu(true, &[])), Some(true));
+        assert_eq!(menu_signed_in(&account_menu(false, &[SETTINGS])), Some(false));
+        assert_eq!(menu_signed_in(&account_menu(false, &[])), Some(false));
+        assert_eq!(menu_signed_in(&json!({"responseContext": {}})), None);
+        assert_eq!(menu_signed_in(&json!({})), None);
     }
 
     #[test]

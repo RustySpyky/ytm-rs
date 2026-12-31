@@ -9,7 +9,7 @@
 //! have no tray, or get one later: `visible` says whether the icon has one to be in.
 //!
 //! The menu shows the song and has play/pause, next and previous, which do what the
-//! media keys do, and Recognize song.
+//! media keys do, and Recognize song. On Linux the mouse wheel over the icon sets the volume.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -30,6 +30,10 @@ pub enum Cmd {
 
 static PENDING: Mutex<Vec<Cmd>> = Mutex::new(Vec::new());
 static INTERACTING: AtomicBool = AtomicBool::new(false);
+
+/// How far a notch of the wheel over the icon moves the volume, in percent (Settings › Sound).
+#[cfg(target_os = "linux")]
+pub static VOLUME_STEP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// How soon a second click makes a double-click: the system's on Windows, macOS's default there.
 pub fn double_click_time() -> std::time::Duration {
@@ -98,11 +102,13 @@ pub struct Tray {
 
 impl Tray {
     /// `wake` is called (from the UI thread's message loop / tray thread) after each click.
+    /// `turn` (Linux) moves the volume by that much, on the tray's own thread: a hidden window's
+    /// next frame can be a second away.
     /// `wait` (Linux): with no tray yet, keep the icon ready for when there is one, as at
     /// sign-in, where the app can start before the desktop's tray does. Without it that's
     /// `Unsupported`.
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
-    pub fn new(icon: &crate::appicon::Variant, wait: bool, wake: impl Fn() + Send + Sync + Clone + 'static) -> anyhow::Result<Self> {
+    pub fn new(icon: &crate::appicon::Variant, wait: bool, wake: impl Fn() + Send + Sync + Clone + 'static, turn: impl Fn(f32) + Send + Sync + 'static) -> anyhow::Result<Self> {
         let size = icon_size();
         let png = icon.rgba(size).ok_or_else(|| anyhow::anyhow!("icon doesn't decode"))?;
         log::debug!("tray icon: {} at {size} px", icon.id);
@@ -113,7 +119,7 @@ impl Tray {
             use std::sync::mpsc::{RecvTimeoutError, channel};
             // ksni only says when the tray goes and comes back, so it's there until it says not.
             let online = std::sync::Arc::new(AtomicBool::new(true));
-            let tray = LinuxTray::new(png, online.clone(), wake);
+            let tray = LinuxTray::new(png, online.clone(), wake, turn);
             let (changes, to_make) = channel::<Change>();
             let (tx, made) = channel();
             std::thread::Builder::new().name("tray".into()).spawn(move || {
@@ -175,7 +181,7 @@ impl Tray {
         #[cfg(not(target_os = "linux"))]
         self.icon.set_now(&now);
         #[cfg(target_os = "linux")]
-        let _ = self.changes.send(Box::new(move |t| t.now = now));
+        let _ = self.changes.send(Box::new(move |t| t.set_now(now)));
     }
 }
 
@@ -240,6 +246,79 @@ fn cut(s: &str, max: usize, len: impl Fn(&str) -> usize) -> String {
     out
 }
 
+/// Add a small, opaque play/pause badge without changing the selected app icon underneath it.
+/// The badge is drawn into the bitmap so Windows, macOS and Linux show the same state.
+fn state_badge(mut image: image::RgbaImage, playing: bool) -> image::RgbaImage {
+    let side = image.width().min(image.height());
+    if side < 8 {
+        return image;
+    }
+    let cx = image.width() as f32 * 0.76;
+    let cy = image.height() as f32 * 0.76;
+    let radius = side as f32 * 0.235;
+    let blend = |dst: &mut image::Rgba<u8>, src: [u8; 4]| {
+        let sa = src[3] as f32 / 255.0;
+        let da = dst[3] as f32 / 255.0;
+        let out_a = sa + da * (1.0 - sa);
+        if out_a == 0.0 {
+            *dst = image::Rgba([0, 0, 0, 0]);
+            return;
+        }
+        for i in 0..3 {
+            dst[i] = (((src[i] as f32 * sa) + (dst[i] as f32 * da * (1.0 - sa))) / out_a).round() as u8;
+        }
+        dst[3] = (out_a * 255.0).round() as u8;
+    };
+    for y in 0..image.height() {
+        for x in 0..image.width() {
+            let dx = x as f32 + 0.5 - cx;
+            let dy = y as f32 + 0.5 - cy;
+            if dx * dx + dy * dy <= radius * radius {
+                blend(image.get_pixel_mut(x, y), [20, 20, 20, 235]);
+            }
+        }
+    }
+    // Kept well inside the disc, so a dark ring shows around the glyph.
+    let half_h = side as f32 * 0.14;
+    let top = (cy - half_h).round().max(0.0) as u32;
+    let bottom = (cy + half_h).round().min(image.height() as f32) as u32;
+    if playing {
+        // Whole pixels, so both bars come out the same width at every size.
+        let bar = (side as f32 * 0.09).round().max(1.0) as u32;
+        let gap = (side as f32 * 0.105).round().max(1.0) as u32;
+        let left = (cx - (2 * bar + gap) as f32 / 2.0).round().max(0.0) as u32;
+        for bar_left in [left, left + bar + gap] {
+            for y in top..bottom {
+                for x in bar_left..(bar_left + bar).min(image.width()) {
+                    blend(image.get_pixel_mut(x, y), [255, 255, 255, 255]);
+                }
+            }
+        }
+    } else {
+        // Sits a little right of centre, where a play triangle looks centred.
+        let left = (cx - side as f32 * 0.09).round().max(0.0) as u32;
+        let length = side as f32 * 0.27;
+        let mid = (top + bottom) as f32 / 2.0;
+        let half = (bottom - top) as f32 / 2.0;
+        for y in top..bottom {
+            let fy = (y as f32 + 0.5 - mid).abs();
+            let to = left + (length * (1.0 - fy / half)).round() as u32;
+            for x in left..to.min(image.width()) {
+                blend(image.get_pixel_mut(x, y), [255, 255, 255, 255]);
+            }
+        }
+    }
+    image
+}
+
+fn tray_image(image: image::RgbaImage, now: &Now) -> image::RgbaImage {
+    if now.song.is_some() {
+        state_badge(image, now.playing)
+    } else {
+        image
+    }
+}
+
 fn push(cmd: Cmd, wake: &impl Fn()) {
     INTERACTING.store(true, Ordering::Relaxed);
     PENDING.lock().unwrap().push(cmd);
@@ -274,11 +353,12 @@ mod desktop {
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-    use super::{Cmd, Now, interact, menu_song, push, tooltip};
+    use super::{Cmd, Now, interact, menu_song, push, tooltip, tray_image};
 
     /// The icon and the menu items that change.
     pub struct Icon {
         icon: TrayIcon,
+        png: image::RgbaImage,
         song: MenuItem,
         play: MenuItem,
         next: MenuItem,
@@ -292,6 +372,15 @@ mod desktop {
         }
 
         pub fn set_now(&self, now: &Now) {
+            let (w, h) = self.png.dimensions();
+            match tray_icon::Icon::from_rgba(tray_image(self.png.clone(), now).into_raw(), w, h) {
+                Ok(icon) => {
+                    if let Err(e) = self.icon.set_icon(Some(icon)) {
+                        log::warn!("tray: couldn't update play/pause badge: {e}");
+                    }
+                }
+                Err(e) => log::warn!("tray: couldn't build play/pause badge: {e}"),
+            }
             self.song.set_text(now.song.as_deref().map_or_else(|| crate::tr!("player-nothing-playing").to_owned(), menu_song));
             self.play.set_text(if now.playing { crate::tr!("ui-pause") } else { crate::tr!("ui-play") });
             // Nothing to play, skip or go back to.
@@ -344,12 +433,12 @@ mod desktop {
         ])?;
         let (w, h) = png.dimensions();
         let icon = TrayIconBuilder::new()
-            .with_icon(tray_icon::Icon::from_rgba(png.into_raw(), w, h)?)
+            .with_icon(tray_icon::Icon::from_rgba(png.clone().into_raw(), w, h)?)
             .with_tooltip("Aeri")
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
             .build()?;
-        Ok(Icon { icon, song, play, next, prev, toggle })
+        Ok(Icon { icon, png, song, play, next, prev, toggle })
     }
 }
 
@@ -359,15 +448,73 @@ use desktop::{Icon, build};
 #[cfg(target_os = "linux")]
 struct LinuxTray {
     icon: ksni::Icon,
+    png: image::RgbaImage,
     shown: bool,
     now: Now,
     online: std::sync::Arc<AtomicBool>,
     wake: Box<dyn Fn() + Send + Sync>,
+    turn: Box<dyn Fn(f32) + Send + Sync>,
+    wheel: Wheel,
+}
+
+/// Reads the desktop's scrolls over the icon.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct Wheel {
+    /// Whether they are Qt's (see `notches`).
+    qt: bool,
+    /// When the last one came, and when the last one that counted did.
+    last: Option<(std::time::Instant, std::time::Instant)>,
+}
+
+#[cfg(target_os = "linux")]
+impl Wheel {
+    /// Scrolls closer together than this are a touchpad's: it sends one a frame, and a wheel
+    /// turned by hand is slower.
+    const SWIPE: std::time::Duration = std::time::Duration::from_millis(30);
+    /// How often a swipe counts as a notch.
+    const SWIPE_NOTCH: std::time::Duration = std::time::Duration::from_millis(150);
+
+    /// How many notches up a scroll at `now` is. Desktops don't agree on it: the Qt ones
+    /// (KDE, LXQt) pass on Qt's 120 a notch, up positive, and a touchpad's or a fine wheel's
+    /// share of that; the others (Waybar, Sway, GNOME's extension) 1 a notch, up negative.
+    /// `qt` starts as what the desktop is, and a delta too large for the others settles it.
+    ///
+    /// GNOME's extension rounds a touchpad's slightest move up to a whole notch, dozens a
+    /// swipe, so outside Qt a swipe counts one now and then.
+    fn notches(&mut self, delta: i32, now: std::time::Instant) -> f32 {
+        self.qt |= delta.unsigned_abs() >= 15;
+        if self.qt {
+            return delta as f32 / 120.0;
+        }
+        // The extension rounds a slight move down to 0: part of the swipe, but not its notch.
+        if delta == 0 {
+            self.last = self.last.map(|(_, counted)| (now, counted));
+            return 0.0;
+        }
+        let up = -(delta as f32);
+        let Some((came, counted)) = self.last else {
+            self.last = Some((now, now));
+            return up;
+        };
+        let swipe = now.duration_since(came) < Self::SWIPE;
+        if swipe && now.duration_since(counted) < Self::SWIPE_NOTCH {
+            self.last = Some((now, counted));
+            return 0.0;
+        }
+        self.last = Some((now, now));
+        if swipe { up.clamp(-1.0, 1.0) } else { up }
+    }
 }
 
 #[cfg(target_os = "linux")]
 impl LinuxTray {
-    fn new(png: image::RgbaImage, online: std::sync::Arc<AtomicBool>, wake: impl Fn() + Send + Sync + 'static) -> Self {
+    fn new(
+        png: image::RgbaImage,
+        online: std::sync::Arc<AtomicBool>,
+        wake: impl Fn() + Send + Sync + 'static,
+        turn: impl Fn(f32) + Send + Sync + 'static,
+    ) -> Self {
         let (width, height) = png.dimensions();
         // ksni expects ARGB32 in network byte order.
         let mut argb = Vec::with_capacity((width * height * 4) as usize);
@@ -377,15 +524,31 @@ impl LinuxTray {
         }
         Self {
             icon: ksni::Icon { width: width as i32, height: height as i32, data: argb },
+            png,
             shown: false,
             now: Now::default(),
             online,
             wake: Box::new(wake),
+            turn: Box::new(turn),
+            wheel: Wheel {
+                qt: std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.split(':').any(|d| d == "KDE" || d == "LXQt")),
+                last: None,
+            },
         }
     }
 
     fn push(&self, cmd: Cmd) {
         push(cmd, &self.wake);
+    }
+
+    fn set_now(&mut self, now: Now) {
+        self.now = now.clone();
+        let image = tray_image(self.png.clone(), &now);
+        self.icon.data.clear();
+        for p in image.pixels() {
+            let [r, g, b, a] = p.0;
+            self.icon.data.extend_from_slice(&[a, r, g, b]);
+        }
     }
 }
 
@@ -427,6 +590,12 @@ impl ksni::Tray for LinuxTray {
 
     fn activate(&mut self, _x: i32, _y: i32) {
         self.push(Cmd::Click);
+    }
+
+    fn scroll(&mut self, delta: i32, orientation: ksni::Orientation) {
+        if orientation == ksni::Orientation::Vertical {
+            (self.turn)(self.wheel.notches(delta, std::time::Instant::now()) * VOLUME_STEP.load(Ordering::Relaxed) as f32 / 100.0);
+        }
     }
 
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
@@ -517,7 +686,7 @@ mod tests {
     fn the_icon_follows_the_desktops_tray() {
         use ksni::Tray as _;
         let online = std::sync::Arc::new(AtomicBool::new(true));
-        let tray = LinuxTray::new(image::RgbaImage::new(1, 1), online.clone(), || {});
+        let tray = LinuxTray::new(image::RgbaImage::new(1, 1), online.clone(), || {}, |_| {});
         // Stays ready for the tray to come back.
         assert!(tray.watcher_offline(ksni::OfflineReason::No));
         assert!(!online.load(Ordering::Relaxed));
@@ -529,12 +698,73 @@ mod tests {
     #[test]
     fn linux_tooltip_has_the_name_once_and_the_song_as_written() {
         use ksni::Tray as _;
-        let mut tray = LinuxTray::new(image::RgbaImage::new(1, 1), Default::default(), || {});
+        let mut tray = LinuxTray::new(image::RgbaImage::new(1, 1), Default::default(), || {}, |_| {});
         assert_eq!((tray.tool_tip().title.as_str(), tray.tool_tip().description.as_str()), ("Aeri", ""));
         tray.now.song = Some("This & That — Artist".to_owned());
         assert_eq!(tray.tool_tip().description, "This & That — Artist");
         tray.now.song = Some("<b>This</b> & That — Artist".to_owned());
         assert_eq!(tray.tool_tip().description, "&lt;b&gt;This&lt;/b&gt; &amp; That — Artist");
+    }
+
+    /// What `deltas`, that many ms apart, come to in notches up.
+    #[cfg(target_os = "linux")]
+    fn turned(qt: bool, apart: u64, deltas: &[i32]) -> Vec<f32> {
+        let mut wheel = Wheel { qt, last: None };
+        let start = std::time::Instant::now();
+        let at = |i: usize| start + std::time::Duration::from_millis(apart * i as u64);
+        deltas.iter().enumerate().map(|(i, d)| wheel.notches(*d, at(i))).collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_notch_over_the_icon_is_one_whichever_way_the_desktop_counts() {
+        // Waybar and Sway: up is -1, and two notches can come as one.
+        assert_eq!(turned(false, 40, &[-1, 1, -2]), [1.0, -1.0, 2.0]);
+        // KDE: up is 120, a touchpad's part of it a part of a notch, however fast they come.
+        assert_eq!(turned(true, 8, &[120, -120, 12]), [1.0, -1.0, 0.1]);
+        // A Qt panel on another desktop is known by its first notch.
+        assert_eq!(turned(false, 8, &[120, 12]), [1.0, 0.1]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_light_swipe_over_the_icon_is_a_few_notches_and_a_wheel_keeps_all_of_its() {
+        let sum = |apart, delta| turned(false, apart, &[delta; 20]).iter().sum::<f32>();
+        // GNOME's extension sends a whole notch for each frame of a swipe.
+        assert_eq!(sum(16, -1), 2.0);
+        assert_eq!(sum(8, -1), 2.0);
+        // A quicker swipe's are larger, and only its first is taken as sent.
+        assert_eq!(sum(16, -3), 4.0);
+        // A wheel turned briskly.
+        assert_eq!(sum(40, -1), 20.0);
+        assert_eq!(sum(40, 1), -20.0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_swipe_down_over_the_icon_counts_though_its_slight_moves_come_as_0() {
+        let sum = |apart, deltas: &[i32]| turned(false, apart, deltas).iter().sum::<f32>();
+        // A quick one, slight at both ends.
+        let quick = [0, 0, 1, 1, 1, 1, 1, 1, 0, 0];
+        assert_eq!(sum(8, &quick), -1.0);
+        assert_eq!(sum(16, &quick), -1.0);
+        // The 0s in a longer one don't stop it from counting on, nor make a wheel of it.
+        let long = [&[0, 0][..], &[1, 0].repeat(14), &[0]].concat();
+        assert_eq!(sum(8, &long), -2.0);
+        assert_eq!(sum(8, &[0; 20]), 0.0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_notch_over_the_icon_is_a_step_of_the_volume_and_sideways_none() {
+        use ksni::{Orientation, Tray as _};
+        let turned = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let t = turned.clone();
+        let mut tray = LinuxTray::new(image::RgbaImage::new(1, 1), Default::default(), || {}, move |by| t.lock().unwrap().push(by));
+        VOLUME_STEP.store(5, Ordering::Relaxed);
+        tray.scroll(120, Orientation::Horizontal);
+        tray.scroll(120, Orientation::Vertical);
+        assert_eq!(*turned.lock().unwrap(), [0.05]);
     }
 
     #[test]
@@ -550,5 +780,48 @@ mod tests {
         assert_eq!(menu_song(&e.repeat(100)), format!("{}…", e.repeat(59)));
         // No space left hanging before the "…".
         assert_eq!(menu_song(&format!("{} b{}", "a".repeat(58), "c".repeat(50))), format!("{}…", "a".repeat(58)));
+    }
+
+    #[test]
+    fn state_badge_has_separate_pause_bars_and_a_pointed_play_triangle() {
+        let base = image::RgbaImage::from_pixel(32, 32, image::Rgba([0, 120, 80, 255]));
+        let paused = state_badge(base.clone(), true);
+        let play = state_badge(base, false);
+        let white = |image: &image::RgbaImage, x, y| image.get_pixel(x, y).0 == [255, 255, 255, 255];
+
+        // The gap between the bars remains the dark badge at the glyph's centre.
+        assert!(!white(&paused, 24, 24));
+        assert!(white(&paused, 21, 24));
+        assert!(white(&paused, 27, 24));
+
+        // The play glyph keeps a straight left edge and narrows only on the right.
+        assert!(white(&play, 21, 20));
+        assert!(white(&play, 21, 24));
+        assert!(!white(&play, 20, 24));
+        assert!(!white(&play, 26, 22));
+        assert_eq!(paused.dimensions(), play.dimensions());
+
+        // Both glyphs stay inside the dark disc at the tray's sizes.
+        for side in [16, 24, 32] {
+            let base = image::RgbaImage::from_pixel(side, side, image::Rgba([0, 120, 80, 255]));
+            let (centre, radius) = (side as f32 * 0.76, side as f32 * 0.235);
+            for playing in [true, false] {
+                let badge = state_badge(base.clone(), playing);
+                let mut drawn = 0;
+                for (x, y, _) in badge.enumerate_pixels().filter(|(x, y, _)| white(&badge, *x, *y)) {
+                    let (dx, dy) = (x as f32 + 0.5 - centre, y as f32 + 0.5 - centre);
+                    assert!(dx * dx + dy * dy <= radius * radius, "{side} px, playing {playing}: ({x}, {y}) is outside the disc");
+                    drawn += 1;
+                }
+                assert!(drawn > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn tray_badge_is_hidden_without_a_loaded_song() {
+        let base = image::RgbaImage::from_pixel(32, 32, image::Rgba([0, 120, 80, 255]));
+        assert_eq!(tray_image(base.clone(), &Now::default()), base);
+        assert_ne!(tray_image(base, &Now { song: Some("Song".to_owned()), playing: false }), image::RgbaImage::from_pixel(32, 32, image::Rgba([0, 120, 80, 255])));
     }
 }

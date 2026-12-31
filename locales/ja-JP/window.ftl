@@ -4,6 +4,7 @@ window-update-ready = アップデートの準備完了
 
 ui-off = オフ
 ui-none = なし
+ui-loud = ラウド
 ui-normal = ノーマル
 ui-quiet = 静か
 ui-crossfeed-light = 弱
@@ -58,6 +59,7 @@ widget-hide-from-sidebar = サイドバーから非表示
 widget-show-in-sidebar = サイドバーに表示
 widget-pin-speed-dial = 「もう一度聴く」にピン留め
 widget-unpin-speed-dial = 「もう一度聴く」からピン留めを解除
+widget-not-interested = 興味なし
 widget-show-in-folder = フォルダーで表示
 widget-delete-download = ダウンロードフォルダーから削除
 palette-pages = ページ
